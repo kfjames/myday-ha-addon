@@ -16,11 +16,11 @@ own options (My Day address, relay secret, interval) are read from /data/options
   RELAY_SECRET  the same value as HOME_RELAY_SECRET in Netlify            (required)
   INTERVAL      seconds between updates                                   (default 900, minimum 20)
 
-Usage:  myday-ha-relay.py            run forever
+Usage:  myday-ha-relay.py            run forever (as an add-on, a line on its input wakes it at once)
         myday-ha-relay.py --once     read and send once, then stop
         myday-ha-relay.py --dry-run  read Home Assistant and print what would be sent (sends nothing, prints no secrets)
 """
-import json, os, re, sys, time, urllib.request, urllib.error
+import json, os, re, sys, threading, time, urllib.request, urllib.error
 
 def load_env():
     cfg = {}
@@ -167,11 +167,25 @@ def explain(e):
     if isinstance(e, urllib.error.URLError): return "could not connect: %s" % e.reason
     return str(e)
 
+def start_wake_listener(wake):
+    """Home Assistant can write a line to this add-on's input (the hassio.addon_stdin service). Any line means "check My Day now".
+    The line's text is never used: a nudge can only make the relay look sooner, so it cannot be abused to change anything."""
+    def listen():
+        try:
+            for _ in sys.stdin:
+                wake.set()
+        except Exception:
+            pass
+    if sys.stdin is not None and not sys.stdin.isatty():
+        threading.Thread(target=listen, daemon=True).start()
+
 def main(argv):
     cfg = load_env(); once = "--once" in argv; dry = "--dry-run" in argv
     if not cfg.get("HA_TOKEN") or (not dry and not cfg.get("RELAY_SECRET")):
         print("Missing HA_TOKEN%s. Put them in ~/.myday-relay.env (see the top of this file)." % ("" if dry else " or RELAY_SECRET"), file=sys.stderr); return 2
     results, fast = [], 0
+    wake = threading.Event()
+    if not once and not dry: start_wake_listener(wake)
     while True:
         failed = False
         try:
@@ -182,7 +196,11 @@ def main(argv):
         except Exception as e:
             failed = True; print(time.strftime("%H:%M:%S"), "problem:", explain(e), file=sys.stderr, flush=True)
         if once or dry: return 1 if failed else 0
-        time.sleep(5 if fast and not failed else (min(cfg["INTERVAL"], 30) if failed else cfg["INTERVAL"])); fast = max(0, fast - 1)
+        delay = 5 if fast and not failed else (min(cfg["INTERVAL"], 30) if failed else cfg["INTERVAL"])
+        if wake.wait(delay):  # a nudge from My Day (through Home Assistant): look right now, then keep looking every 5 s for a minute
+            wake.clear(); fast = 12; print(time.strftime("%H:%M:%S"), "woken by My Day", flush=True)
+        else:
+            fast = max(0, fast - 1)
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
